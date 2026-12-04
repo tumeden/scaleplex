@@ -6,9 +6,8 @@
 //
 // Worker discovery — three coexisting sources, deduped by URL:
 //   1. DNS  — lookup of WORKERS_DNS (k8s headless Service or any A-record
-//      set), re-resolved every WORKERS_REFRESH_SECONDS. Default for k8s
-//      and docker compose (Docker's embedded DNS resolves a service name
-//      to all replica IPs as multiple A records).
+//      set), re-resolved every WORKERS_REFRESH_SECONDS when configured.
+//      Kubernetes and Docker Compose manifests configure their service name.
 //   2. LIST — static comma-separated host[:port] list in WORKERS_LIST,
 //      loaded once at startup. For fixed multi-host deployments without
 //      a DNS layer.
@@ -489,6 +488,16 @@ func probeWorker(client *http.Client, w *worker) {
 	// for shutdown (#242). An older worker that doesn't report ready counts
 	// as ready.
 	w.healthy = c.FFmpegOK && !c.Draining && (c.Ready == nil || *c.Ready)
+	if w.downAt.After(start) {
+		// A dispatch failed after this probe started: the probe's answer is
+		// older than that evidence, so it must not resurrect the worker. The
+		// next probe decides. lastProbeStart is left alone so healthySince
+		// can't be satisfied by this stale result either.
+		w.healthy = false
+		w.lastUpdated = time.Now()
+		w.mu.Unlock()
+		return
+	}
 	w.lastProbeStart = start
 	w.activeSessions = c.ActiveSessions
 	w.maxSessions = c.MaxSessions
@@ -664,7 +673,7 @@ var (
 
 func main() {
 	listen := envOr("LISTEN_ADDR", defaultListenAddr)
-	workersDNS := envOr("WORKERS_DNS", "scaleplex-worker.scaleplex.svc.cluster.local")
+	workersDNS := strings.TrimSpace(os.Getenv("WORKERS_DNS"))
 	workerPort, _ := strconv.Atoi(envOr("WORKER_PORT", strconv.Itoa(defaultWorkerPort)))
 	refresh := envSecondsOr("WORKERS_REFRESH_SECONDS", defaultRefreshSeconds)
 	probe := envSecondsOr("WORKERS_PROBE_SECONDS", defaultProbeSeconds)
@@ -685,6 +694,21 @@ func main() {
 
 	pl.dns, pl.port = workersDNS, workerPort
 	recoveryWait = time.Duration(envSecondsOr("SCALEPLEX_RECOVERY_WAIT_SECONDS", int(defaultRecoveryWait/time.Second))) * time.Second
+	// Playback-session affinity (docs/SESSION_AFFINITY.md).
+	aff = newAffinityTable(affinityConfigFromEnv())
+	if err := aff.load(); err != nil && aff.cfg.enabled {
+		// Fail closed: starting empty would let running playbacks' next seek
+		// land on another worker. The operator must decide explicitly.
+		log.Fatalf("affinity: state file %s unreadable: %v — refusing to start with pins lost. "+
+			"Fix the file, or delete it (accepting that playbacks running now may move on their next seek), "+
+			"or unset SCALEPLEX_AFFINITY_STATE_FILE.", aff.cfg.stateFile, err)
+	}
+	log.Printf("affinity: enabled=%t idle-ttl=%s wait=%s failed-ttl=%s max=%d state-file=%t restored=%d",
+		aff.cfg.enabled, aff.cfg.idleTTL, aff.cfg.wait, aff.cfg.failedTTL, aff.cfg.maxEntries, aff.cfg.stateFile != "", aff.len())
+	if aff.cfg.enabled && aff.cfg.stateFile == "" {
+		log.Printf("affinity: no SCALEPLEX_AFFINITY_STATE_FILE — pins are lost on restart; a seek right after a restart may move a playback to another worker")
+	}
+	go aff.janitor(time.Minute)
 	go discoveryLoop(workersDNS, workerPort, refresh, probe)
 	go pushReaperLoop(time.Duration(pushReap)*time.Second, time.Duration(pushTimeout)*time.Second)
 
@@ -706,7 +730,9 @@ func main() {
 }
 
 func discoveryLoop(dns string, port, refreshSec, probeSec int) {
-	pl.refresh(dns, port)
+	if dns != "" {
+		pl.refresh(dns, port)
+	}
 	pl.probeAll(probeClient)
 
 	refreshTick := time.NewTicker(time.Duration(refreshSec) * time.Second)
@@ -717,7 +743,9 @@ func discoveryLoop(dns string, port, refreshSec, probeSec int) {
 	for {
 		select {
 		case <-refreshTick.C:
-			pl.refresh(dns, port)
+			if dns != "" {
+				pl.refresh(dns, port)
+			}
 			updateWorkerMetrics()
 		case <-probeTick.C:
 			pl.probeAll(probeClient)

@@ -78,8 +78,9 @@ type capabilityResponse struct {
 }
 
 type taskRegistry struct {
-	mu    sync.Mutex
-	tasks map[string]*runningTask
+	mu       sync.Mutex
+	tasks    map[string]*runningTask
+	admitted int
 }
 
 type runningTask struct {
@@ -115,10 +116,29 @@ func (r *taskRegistry) register(id string, t *runningTask) {
 	r.tasks[id] = t
 }
 
-func (r *taskRegistry) unregister(id string) {
+func (r *taskRegistry) unregister(id string, task *runningTask) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.tasks, id)
+	if r.tasks[id] == task {
+		delete(r.tasks, id)
+	}
+}
+
+// reserve holds a capacity slot before request processing or process spawn.
+func (r *taskRegistry) reserve(limit int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if limit > 0 && r.admitted >= limit {
+		return false
+	}
+	r.admitted++
+	return true
+}
+
+func (r *taskRegistry) release() {
+	r.mu.Lock()
+	r.admitted--
+	r.mu.Unlock()
 }
 
 func (r *taskRegistry) activeCount() int {
@@ -432,11 +452,12 @@ func handleTask(w http.ResponseWriter, r *http.Request) {
 	// Soft cap: when WORKER_MAX_SESSIONS is set and we're at it, refuse
 	// with 503 so the orchestrator falls through to the next-best worker.
 	// 0 = unlimited (default).
-	if cap := maxSessions(); cap > 0 && registry.activeCount() >= cap {
+	if !registry.reserve(maxSessions()) {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "worker at capacity", http.StatusServiceUnavailable)
 		return
 	}
+	defer registry.release()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -565,7 +586,7 @@ func handleTask(w http.ResponseWriter, r *http.Request) {
 	registry.register(req.SessionID, task)
 	metricActiveSessions.Set(float64(registry.activeCount()))
 	defer func() {
-		registry.unregister(req.SessionID)
+		registry.unregister(req.SessionID, task)
 		n := registry.activeCount()
 		metricActiveSessions.Set(float64(n))
 		if n == 0 {
@@ -816,6 +837,7 @@ func handleTaskByID(w http.ResponseWriter, r *http.Request) {
 func streamPrefixed(rc io.ReadCloser, w *lockedWriter, prefix string, done chan<- struct{}, peek func([]byte)) {
 	defer rc.Close()
 	defer func() { done <- struct{}{} }()
+	fr := newLineFramer(prefix) // one prefix per line (see framing.go)
 	buf := make([]byte, 4096)
 	for {
 		n, err := rc.Read(buf)
@@ -823,9 +845,14 @@ func streamPrefixed(rc io.ReadCloser, w *lockedWriter, prefix string, done chan<
 			if peek != nil {
 				peek(buf[:n])
 			}
-			_, _ = w.writePrefixed(prefix, buf[:n])
+			if frames := fr.feed(buf[:n]); len(frames) > 0 {
+				_, _ = w.Write(frames)
+			}
 		}
 		if err != nil {
+			if tail := fr.flush(); len(tail) > 0 {
+				_, _ = w.Write(tail)
+			}
 			return
 		}
 	}

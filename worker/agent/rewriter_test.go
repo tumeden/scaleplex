@@ -425,6 +425,9 @@ func TestRewriter_RateControl_CRFOnly_PassesThrough(t *testing.T) {
 }
 
 func TestRewriter_AV1H264_EnvLIBVA_DefaultsAreImageResident(t *testing.T) {
+	// Pin the driver: without this the expectation depends on the GPU of the
+	// host running the tests (detectVAAPIDriver picks radeonsi on AMD).
+	t.Setenv("HW_VAAPI_DRIVER", "iHD")
 	out := Rewrite(swArgsAV1H264, map[string]string{"TZ": "Europe/Brussels"}, nil)
 	// Default scaleplex worker doesn't override LIBVA_DRIVERS_PATH —
 	// libva auto-discovers iHD under /usr/lib/x86_64-linux-gnu/dri.
@@ -3217,5 +3220,15 @@ func TestRewriter_HDRSource_EmittedExactlyOnce_SWReshape(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected exactly 1 video:hdr-source(...) tag, got %d: %v", count, out.Changes)
+	}
+}
+
+// The rewriter forwards whichever VAAPI driver is selected for the host; an
+// AMD host (or an HW_VAAPI_DRIVER override) gets radeonsi, not iHD.
+func TestRewriter_EnvLIBVA_FollowsSelectedDriver(t *testing.T) {
+	t.Setenv("HW_VAAPI_DRIVER", "radeonsi")
+	out := Rewrite(swArgsAV1H264, nil, nil)
+	if got := out.Env["LIBVA_DRIVER_NAME"]; got != "radeonsi" {
+		t.Fatalf("LIBVA_DRIVER_NAME=%q want radeonsi", got)
 	}
 }

@@ -36,6 +36,9 @@ const (
 	stdoutPrefix = "[stdout] "
 	stderrPrefix = "[stderr] "
 	eventPrefix  = "[scaleplex] "
+
+	stdoutNoEOLPrefix = "[stdout-noeol] "
+	stderrNoEOLPrefix = "[stderr-noeol] "
 )
 
 type taskRequest struct {
@@ -187,6 +190,12 @@ func streamAndDemultiplex(r io.Reader) int {
 // event line.
 func routeLine(line []byte, fl *lineFlushers, exitCode *int32) {
 	switch {
+	// "-noeol" frames carry bytes that did not end a line on the worker (the
+	// tail at EOF, or a chunk of an overlong line). Their '\n' is framing only.
+	case bytes.HasPrefix(line, []byte(stdoutNoEOLPrefix)):
+		fl.stdout.Write(bytes.TrimSuffix(line[len(stdoutNoEOLPrefix):], []byte("\n")))
+	case bytes.HasPrefix(line, []byte(stderrNoEOLPrefix)):
+		fl.stderr.Write(bytes.TrimSuffix(line[len(stderrNoEOLPrefix):], []byte("\n")))
 	case bytes.HasPrefix(line, []byte(stdoutPrefix)):
 		fl.stdout.Write(line[len(stdoutPrefix):])
 	case bytes.HasPrefix(line, []byte(stderrPrefix)):
@@ -355,6 +364,15 @@ func collectEnv() map[string]string {
 	// Failure/absent → unset, worker falls back to the L3 probe. Explicit env
 	// override (already copied above) wins. Pre-#126 read myPlexSubscription
 	// from Preferences.xml; modern Plex doesn't cache it there.
+	// Server scope for playback-session affinity (docs/SESSION_AFFINITY.md):
+	// Plex transcode-session UUIDs are per server, so the orchestrator keys
+	// affinity by (server, UUID). The machine identifier is a public server
+	// id (it appears in plex.tv URLs), not a credential. Explicit env wins.
+	if _, has := out["SCALEPLEX_PMS_INSTANCE_ID"]; !has {
+		if id := readLocalMachineID(); id != "" {
+			out["SCALEPLEX_PMS_INSTANCE_ID"] = id
+		}
+	}
 	if _, has := out["SCALEPLEX_PASS_ACTIVE"]; !has {
 		if pa := passActiveFromLocalAPI(); pa != "" {
 			out["SCALEPLEX_PASS_ACTIVE"] = pa
@@ -413,9 +431,7 @@ func passActiveFromLocalAPI() string {
 // server's own auth token (the one Plex itself uses against plex.tv) and is
 // the right credential for a localhost API hit. Returns "" when missing.
 func readLocalPlexToken() string {
-	path := envOr("SCALEPLEX_PMS_PREFS",
-		"/config/Library/Application Support/Plex Media Server/Preferences.xml")
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(prefsPath())
 	if err != nil {
 		return ""
 	}
@@ -424,6 +440,36 @@ func readLocalPlexToken() string {
 		return ""
 	}
 	return string(m[1])
+}
+
+var (
+	reProcessedMachineID = regexp.MustCompile(`ProcessedMachineIdentifier="([^"]+)"`)
+	reMachineID          = regexp.MustCompile(`\bMachineIdentifier="([^"]+)"`)
+)
+
+// readLocalMachineID returns this Plex server's ProcessedMachineIdentifier
+// (falling back to MachineIdentifier) from Preferences.xml, or "".
+func readLocalMachineID() string {
+	b, err := os.ReadFile(prefsPath())
+	if err != nil {
+		return ""
+	}
+	return machineIDFromPrefs(b)
+}
+
+func machineIDFromPrefs(b []byte) string {
+	if m := reProcessedMachineID.FindSubmatch(b); m != nil {
+		return string(m[1])
+	}
+	if m := reMachineID.FindSubmatch(b); m != nil {
+		return string(m[1])
+	}
+	return ""
+}
+
+func prefsPath() string {
+	return envOr("SCALEPLEX_PMS_PREFS",
+		"/config/Library/Application Support/Plex Media Server/Preferences.xml")
 }
 
 func envOr(k, dflt string) string {

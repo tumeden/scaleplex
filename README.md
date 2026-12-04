@@ -364,7 +364,9 @@ For homelabs without a Kubernetes cluster. The same three components
   [`deploy/docker/multi-host.md`](deploy/docker/multi-host.md) for
   `docker run` recipes per host. Three discovery modes coexist:
   - **DNS** (`WORKERS_DNS` on orchestrator) — k8s pattern, also works
-    on docker compose where the service name resolves on the bridge.
+    on docker compose where the service name resolves on the bridge. DNS
+    discovery is disabled when `WORKERS_DNS` is unset or empty; the bundled
+    Kubernetes and Compose configurations set it explicitly.
   - **LIST** (`WORKERS_LIST=host1:3501,host2:3501` on orchestrator) —
     static comma-separated, no DNS needed.
   - **PUSH** (`SCALEPLEX_ORCHESTRATOR_URL` on each worker) —

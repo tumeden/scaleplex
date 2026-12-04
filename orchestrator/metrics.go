@@ -29,6 +29,11 @@ var (
 		Buckets: []float64{1, 2, 3, 4, 5, 8, 12},
 	})
 
+	metricAffinityTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "scaleplex_orch_affinity_total",
+		Help: "Playback-session affinity decisions (docs/SESSION_AFFINITY.md).",
+	}, []string{"result"}) // new | follow | busy | reject_unavailable | reject_tombstone | pending_timeout | table_full | persist_refused | persist_failed | ambiguous_pinned | follow_failed | no_key | recovery_blocked
+
 	metricKillTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "scaleplex_orch_kill_total",
 		Help: "POST /task/<id>/kill outcomes.",

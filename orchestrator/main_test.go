@@ -48,6 +48,7 @@ func (s *stubWorker) handler() http.Handler {
 func resetGlobals() {
 	pl = &pool{workers: make(map[string]*worker)}
 	sessions = &sessionTracker{m: make(map[string]string)}
+	aff = newAffinityTable(defaultAffinityConfig())
 }
 
 func addWorker(t *testing.T, url string, active, max int, healthy bool) *worker {

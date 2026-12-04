@@ -246,3 +246,74 @@ func TestRouteLine_StripsPrefixesAndTracksExit(t *testing.T) {
 		})
 	}
 }
+
+// Affinity server scope (docs/SESSION_AFFINITY.md): prefer the processed id,
+// fall back to MachineIdentifier, never confuse the two.
+func TestMachineIDFromPrefs(t *testing.T) {
+	cases := []struct{ xml, want string }{
+		{`<Preferences MachineIdentifier="raw-1" ProcessedMachineIdentifier="proc-1" PlexOnlineToken="tok"/>`, "proc-1"},
+		{`<Preferences ProcessedMachineIdentifier="proc-2" MachineIdentifier="raw-2"/>`, "proc-2"},
+		{`<Preferences MachineIdentifier="raw-3"/>`, "raw-3"},
+		{`<Preferences PlexOnlineToken="tok"/>`, ""},
+	}
+	for _, c := range cases {
+		if got := machineIDFromPrefs([]byte(c.xml)); got != c.want {
+			t.Errorf("%s: got %q want %q", c.xml, got, c.want)
+		}
+	}
+}
+
+func TestCollectEnv_PMSInstanceID(t *testing.T) {
+	dir := t.TempDir()
+	prefs := dir + "/Preferences.xml"
+	if err := os.WriteFile(prefs, []byte(`<Preferences ProcessedMachineIdentifier="abc123"/>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SCALEPLEX_PMS_PREFS", prefs)
+	t.Setenv("SCALEPLEX_PASS_ACTIVE", "1") // skip the local API probe
+	if got := collectEnv()["SCALEPLEX_PMS_INSTANCE_ID"]; got != "abc123" {
+		t.Fatalf("instance id=%q want abc123", got)
+	}
+	t.Setenv("SCALEPLEX_PMS_INSTANCE_ID", "override")
+	if got := collectEnv()["SCALEPLEX_PMS_INSTANCE_ID"]; got != "override" {
+		t.Fatalf("explicit env should win, got %q", got)
+	}
+}
+
+// Worker framing (worker/agent/framing.go): one prefix per line, and -noeol
+// frames whose trailing '\n' is framing only. The shim must reproduce the
+// original bytes exactly on the right stream.
+func TestDemux_FramedStreamsExact(t *testing.T) {
+	dir := t.TempDir()
+	so, err := os.Create(filepath.Join(dir, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	se, err := os.Create(filepath.Join(dir, "err"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl := &lineFlushers{stdout: &bufWriter{w: so}, stderr: &bufWriter{w: se}}
+	stream := "[stdout] a\n[stderr] e1\n[stdout] b\rprogress\r" +
+		"[stdout-noeol] xxxx\n[stdout-noeol] yy\n[stdout] zz\n" +
+		"[stderr-noeol] last-err\n[stdout-noeol] tail\n[scaleplex] ffmpeg exit: success\n"
+	exit := int32(1)
+	res := splitLinesKeepDelim([]byte(stream))
+	for _, line := range res.complete {
+		routeLine(line, fl, &exit)
+	}
+	so.Close()
+	se.Close()
+	gotOut, _ := os.ReadFile(filepath.Join(dir, "out"))
+	gotErr, _ := os.ReadFile(filepath.Join(dir, "err"))
+	// "[stdout] b\r" then "progress\r" (untagged → stderr, as before).
+	if string(gotOut) != "a\nb\rxxxxyyzz\ntail" {
+		t.Fatalf("stdout=%q", gotOut)
+	}
+	if !strings.HasPrefix(string(gotErr), "e1\nprogress\rlast-err") {
+		t.Fatalf("stderr=%q", gotErr)
+	}
+	if exit != 0 {
+		t.Fatalf("exit=%d", exit)
+	}
+}

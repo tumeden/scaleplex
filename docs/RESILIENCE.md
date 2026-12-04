@@ -192,6 +192,12 @@ Dispatch and recovery live in `orchestrator/failover.go`:
 
 ### Failure handling (#219, #242)
 
+> **Playback-session affinity:** jobs that carry a Plex transcode-session
+> UUID are pinned to their first worker. For those jobs the fall-through and
+> mid-stream recovery below do **not** move the playback to another worker.
+> See [SESSION_AFFINITY.md](SESSION_AFFINITY.md). The rules below apply to
+> the first job of a playback and to jobs without a Plex session identity.
+
 - **503 (at capacity or draining)** before any response → fall through
   to the next candidate.
 - **Connection refused/reset** before any response → fall through too,
